@@ -1,11 +1,4 @@
 // HEBDEN BRIDGE OCU - OPTIMIZED VERSION v1.35
-// v1.35 trying to fix display redraw
-// V1.33 Machine lock and HASH check
-// v1.32 Mouse curser hidden
-// v1.31 SetBerthContent() called BEFORE serial send
-// v1.3 Performance optimization: Reduced paint calls and regional invalidation
-// Previous versions: See original file for complete history
-
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
