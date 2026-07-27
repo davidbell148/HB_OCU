@@ -700,13 +700,19 @@ void SetBerthContent(int idx, const std::wstring& content)
 
     HWND hw = g_hMainWnd ? g_hMainWnd : GetActiveWindow();
     if (!hw) {
-        InvalidateRect(nullptr, nullptr, FALSE);
-        return;
-    }
-
-    // ✅ Only invalidate the berth rectangle, not the whole window
+       // Request full erase + repaint if we don't have a valid window
+         InvalidateRect(nullptr, nullptr, TRUE);
+         return;
+     }
+ 
+         // Only redraw the affected berth rectangle and ensure the background is erased
     RECT rc = GetBerthPaintRect(hw, idx);
-    InvalidateRect(hw, &rc, FALSE);
+    if (rc.left < rc.right && rc.top < rc.bottom) {
+        RedrawWindow(hw, &rc, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+    } else {
+     // Fallback to full repaint if the computed rect is degenerate
+         RedrawWindow(hw, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+    }
 }
 
 HFONT CreateMonoFont(int pixelHeight)
@@ -1095,7 +1101,11 @@ void SetBerthAt(int col, int row, const std::wstring& name)
     HWND hw = g_hMainWnd ? g_hMainWnd : GetActiveWindow();
     if (hw) {
         RECT rc = GetBerthPaintRect(hw, idx);
-        InvalidateRect(hw, &rc, FALSE);
+        if (rc.left < rc.right && rc.top < rc.bottom) {
+            RedrawWindow(hw, &rc, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+        } else {
+            RedrawWindow(hw, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+        }
     }
 }
 
@@ -2001,9 +2011,32 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         return MA_ACTIVATE;
 
     case WM_ERASEBKGND:
-        if (g_havePngBackground)
-            return 1;
-        break;
+     {
+         // Paint the background for the erase DC (prevents stale pixels when uncovered)
+         HDC hdc = (HDC)wParam;
+         if (!hdc) return 0;
+            
+         RECT rc;
+         // Use client rect for simplicity (safe and robust with remote viewers)
+         GetClientRect(hWnd, &rc);
+            
+         if (g_havePngBackground && g_mapBitmap)
+         {
+             // Draw the PNG background into the erase DC
+             Gdiplus::Graphics g(hdc);
+             g.SetInterpolationMode(Gdiplus::InterpolationModeHighQuality);
+             g.DrawImage(g_mapBitmap, 0, 0, rc.right - rc.left, rc.bottom - rc.top);
+         }
+         else
+         {
+             HBRUSH hbr = CreateSolidBrush(RGB(0, 0, 0));
+             FillRect(hdc, &rc, hbr);
+             DeleteObject(hbr);
+         }
+            
+         // Tell Windows we've handled the background erase
+         return 1;
+     }
 
     case WM_ACTIVATE:
         if (wParam != WA_INACTIVE && !IsChild(hWnd, GetFocus()))
@@ -2014,6 +2047,16 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         if (hBerthEdit)
             SetFocus(hBerthEdit);
         return 0;
+        
+    case WM_SHOWWINDOW:
+        // Force a full erase+paint when the window becomes visible. This helps with
+        // remote-control viewers or overlays that can leave parts of the window stale.
+         if (wParam) {
+            InvalidateRect(hWnd, NULL, TRUE);
+            UpdateWindow(hWnd);
+            
+        }
+         break;
 
     case WM_CTLCOLORSTATIC:
         return (INT_PTR)hBlackBrush;
@@ -2252,9 +2295,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hWnd, &ps);
-
-        SelectClipRgn(hdc, NULL);
-
+                
         if (g_havePngBackground && g_mapBitmap)
         {
             RECT rc;
