@@ -1,15 +1,8 @@
-// HEBDEN BRIDGE OCU - OPTIMIZED VERSION v1.34-patched
-// Changes in this patched file:
-// - Fixed buffer overrun from GetWindowTextW -> std::wstring (off-by-one) that caused STATUS_STACK_BUFFER_OVERRUN (0xc0000409)
-// - Added timestamped startup logging to %TEMP%\HB_OCU_startup.log
-// - Installed UnhandledExceptionFilter to record crash exception code/address
-// - Kept previous improvements: UI marshalling of serial updates, safer Sha256, proper thread stop + _beginthreadex, resource cleanup, safer UTF conversion, centralized BCC/frame helpers
-// - Added defensive checks and extra appendLog calls at key points (wWinMain start, CheckMachineLock result, GDI+ init, CreateWindow, OpenSerialPort result, WM_DESTROY, Serial thread start/exit).
-//
-// Build notes:
-// - Requires existing resource.h with IDs (IDB_MAPPNG, IDR_INCONSOLATA_TTF, etc).
-// - Link: comctl32.lib gdiplus.lib crypt32.lib advapi32.lib
-// - This file replaces the previous HB_OCU.cpp. Verify resource IDs and project settings.
+/* Full file: HB_OCU.cpp
+   Replaced HB_OCU.cpp with marshaling of UI calls, logging, exception filter,
+   and GetWindowTextW safety fixes.
+   Note: keep your resource.h and .rc resources in the project as before.
+*/
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -24,96 +17,68 @@
 #include <algorithm>
 #include <gdiplus.h>
 #include <thread>
-#include <mutex>
-#include <process.h> // _beginthreadex, _endthreadex
+#include <cstdarg>
+
+#include "resource.h"
+
 #include <wincrypt.h>
 #include <iostream>
 #include <sstream>
 #include <iomanip>
-#include <atomic>
-#include <cstdarg>
-
-#include "resource.h"
 
 using std::min;
 using std::max;
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "gdiplus.lib")
+
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "advapi32.lib")
 
 #define MAX_LOADSTRING 100
 
-// Forward declarations
-HFONT CreateMonoFont(int pixelHeight);
-unsigned __stdcall SerialReaderThread(void* lpParam);
-
-//
-// --- Simple logging helpers (append-only) ---
-// Log path: %TEMP%\HB_OCU_startup.log
-//
-static std::string WideToUtf8Simple(const std::wstring& w) {
-    if (w.empty()) return {};
-    int size = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    if (size <= 0) return {};
-    std::string out(size, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &out[0], size, nullptr, nullptr);
-    return out;
-}
-
+// Logging helpers
 static std::string LogPath()
 {
-    char buf[MAX_PATH] = { 0 };
-    DWORD n = GetTempPathA(MAX_PATH, buf);
-    if (n == 0 || n > MAX_PATH) {
-        return "HB_OCU_startup.log";
-    }
-    std::string p(buf);
-    p += "HB_OCU_startup.log";
+    char buf[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, buf);
+    std::string p = std::string(buf) + "HB_OCU_startup.log";
     return p;
 }
 
 static void AppendLog(const char* fmt, ...)
 {
     std::string path = LogPath();
-
     HANDLE h = CreateFileA(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     SetFilePointer(h, 0, nullptr, FILE_END);
 
-    char body[1024];
+    char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(body, sizeof(body), fmt, ap);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
 
-    if (n <= 0) { CloseHandle(h); return; }
-
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    char header[128];
-    int hn = sprintf_s(header, sizeof(header), "%04d-%02d-%02d %02d:%02d:%02d.%03d ",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-
-    DWORD written = 0;
-    WriteFile(h, header, (DWORD)hn, &written, nullptr);
-    WriteFile(h, body, (DWORD)min(n, (int)sizeof(body)), &written, nullptr);
-    WriteFile(h, "\r\n", 2, &written, nullptr);
+    if (n > 0) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        char header[128];
+        sprintf_s(header, "%04d-%02d-%02d %02d:%02d:%02d.%03d ",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        DWORD written = 0;
+        WriteFile(h, header, (DWORD)strlen(header), &written, nullptr);
+        WriteFile(h, buf, (DWORD)min(n, (int)sizeof(buf)), &written, nullptr);
+        WriteFile(h, "\r\n", 2, &written, nullptr);
+    }
     CloseHandle(h);
 }
 
 LONG WINAPI MyUnhandledExceptionFilter(struct _EXCEPTION_POINTERS* ExceptionInfo)
 {
-    if (ExceptionInfo && ExceptionInfo->ExceptionRecord) {
-        AppendLog("Unhandled exception code=0x%08x at addr=0x%p",
-            ExceptionInfo->ExceptionRecord->ExceptionCode,
-            ExceptionInfo->ExceptionRecord->ExceptionAddress);
-    }
-    else {
-        AppendLog("Unhandled exception (no details)");
-    }
+    AppendLog("Unhandled exception code=0x%08x at addr=0x%p",
+        ExceptionInfo->ExceptionRecord->ExceptionCode,
+        ExceptionInfo->ExceptionRecord->ExceptionAddress);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -127,18 +92,16 @@ static std::string ToHex(const BYTE* data, size_t len)
     return oss.str();
 }
 
-// Compute SHA‑256 hash with proper cleanup
+// Compute SHA‑256 hash
 static std::string Sha256(const BYTE* data, size_t len)
 {
     HCRYPTPROV hProv = 0;
     HCRYPTHASH hHash = 0;
     BYTE hash[32];
     DWORD hashLen = sizeof(hash);
-    std::string result;
 
-    if (!CryptAcquireContext(&hProv, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
+    if (!CryptAcquireContext(&hProv, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT))
         return "";
-    }
 
     if (!CryptCreateHash(hProv, CALG_SHA_256, 0, 0, &hHash)) {
         CryptReleaseContext(hProv, 0);
@@ -157,15 +120,12 @@ static std::string Sha256(const BYTE* data, size_t len)
         return "";
     }
 
-    result = ToHex(hash, hashLen);
+    std::string result = ToHex(hash, hashLen);
 
-    // cleanup
     CryptDestroyHash(hHash);
     CryptReleaseContext(hProv, 0);
 
-    // zero sensitive stack memory
     SecureZeroMemory(hash, sizeof(hash));
-
     return result;
 }
 
@@ -183,7 +143,7 @@ bool CheckMachineLock()
 {
     const char* LOCK_FILE = "machine_lock.bin";
 
-    // Check file exists and non-empty
+    // Check file exists
     std::ifstream file(LOCK_FILE, std::ios::binary | std::ios::ate);
     if (!file)
     {
@@ -270,7 +230,7 @@ bool CheckMachineLock()
             "Licence mismatch.\nThis installation is not authorised.",
             "Licence Error",
             MB_ICONERROR);
-        AppendLog("CheckMachineLock: hash mismatch");
+        AppendLog("CheckMachineLock: mismatch");
         return false;
     }
 
@@ -313,6 +273,13 @@ void InstallStatusBarSubclass(HWND hStatus)
 }
 
 #define WM_CREATE_CUSTOM_CARET (WM_USER + 0x100)
+#define WM_USER_BERTH_PAYLOAD  (WM_APP + 300)
+#define WM_USER_SET_STATUS     (WM_APP + 301)
+
+struct BerthPayload {
+    std::string type;
+    std::string payload;
+};
 
 int GetStatusBarHeight(HWND hStatus)
 {
@@ -522,10 +489,6 @@ std::vector<std::wstring> berthContents;
 std::vector<POINT> berthPixelOffsets;
 static RECT GetBerthPaintRect(HWND hw, int idx);
 
-HFONT g_hBoldFont = nullptr;
-HFONT g_hEditFont = nullptr;
-HFONT g_hMonoFont = nullptr;
-
 void SetBerthPixelOffset(int col, int row, int dx, int dy) {
     if (col < 0 || col >= gridCols || row < 0 || row >= gridRows) return;
     int idx = row * gridCols + col;
@@ -558,7 +521,6 @@ POINT GetCellOrigin(HWND hWnd, int col, int row);
 void SendCC(const std::string& headcode, const std::wstring& berth);
 void SendCB(const std::wstring& berth);
 
-// GDI+
 ULONG_PTR g_gdiplusToken = 0;
 Gdiplus::Bitmap* g_mapBitmap = nullptr;
 bool g_havePngBackground = false;
@@ -713,6 +675,7 @@ struct AnsiGraphic {
     int height = 0;
 };
 
+HFONT g_hMonoFont = nullptr;
 int g_charW = 8;
 int g_charH = 16;
 AnsiGraphic g_mapGraphic;
@@ -720,328 +683,52 @@ bool g_haveMapGraphic = false;
 int g_mapAnchorCol = 0;
 int g_mapAnchorRow = 0;
 
-// Synchronization primitives
-std::mutex g_commMutex; // protects comm state (currentState, ackCount, failCount, repeats, awaitingCTAck, lastCTSent)
-std::mutex g_berthMutex; // protects berth vectors if accessed from multiple threads (defensive)
-HANDLE g_hSerialThread = nullptr;
-HANDLE g_hStopEvent = nullptr;
-
-// Comm state
-enum LinkState { STATE_CQ, STATE_CT };
-LinkState currentState = STATE_CQ;
-int ackCount = 0;
-int failCount = 0;
-int cqRepeat = 0;
-int ctRepeat = 0;
-
-ULONGLONG lastCTSent = 0;
-bool awaitingCTAck = false;
-
-std::unordered_map<std::string, std::string> headcodeMap;
-
-// Protocol bytes
-const char ACK = 0x06;
-const char NAK = 0x15;
-const char SOH = 0x01;
-const char STX = 0x02;
-const char ETX = 0x03;
-
-// Utilities: Wide <-> UTF-8 conversion
-static std::string WideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int size = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    if (size <= 0) return {};
-    std::string out(size, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &out[0], size, nullptr, nullptr);
-    return out;
-}
-
-// Centralized BCC calculation and frame building
-unsigned char CalculateBCCForFrame(const std::string& frameWithoutBcc) {
-    unsigned char bcc = 0;
-    for (size_t i = 1; i < frameWithoutBcc.size(); ++i) {
-        bcc ^= static_cast<unsigned char>(frameWithoutBcc[i]);
-    }
-    return bcc;
-}
-
-std::string BuildFrameWithRepeat(const std::string& payload, unsigned char repeatAscii) {
-    std::string msg;
-    msg.push_back(STX);
-    msg.push_back((char)repeatAscii);
-    msg += payload;
-    msg.push_back(ETX);
-    unsigned char bcc = CalculateBCCForFrame(msg);
-    msg.push_back((char)bcc);
-    return msg;
-}
-
-unsigned char CalculateSendBCC(const std::string& data) {
-    return CalculateBCCForFrame(data);
-}
-
-bool ValidateMessage(const std::string& raw) {
-    if (raw.size() < 5) return false;
-    size_t stxPos = raw.find(STX);
-    size_t etxPos = raw.find(ETX);
-    if (etxPos == std::string::npos || stxPos == std::string::npos) return false;
-    if (etxPos + 1 >= raw.size()) return false;
-
-    unsigned char calcBcc = 0;
-    if (!raw.empty() && raw[0] == SOH) {
-        for (size_t i = 1; i <= etxPos; ++i) calcBcc ^= (unsigned char)raw[i];
-    }
-    else {
-        for (size_t i = stxPos + 1; i <= etxPos; ++i) calcBcc ^= (unsigned char)raw[i];
-    }
-    unsigned char recvBcc = (unsigned char)raw[etxPos + 1];
-    return calcBcc == recvBcc;
-}
-
-std::string BuildMessagePS9(const std::string& classificationText, unsigned char repeatAscii) {
-    return BuildFrameWithRepeat(classificationText, repeatAscii);
-}
-
-void SendCQ() {
-    std::lock_guard<std::mutex> lk(g_commMutex);
-    cqRepeat = 0;
-    std::string cqText = "CQTHE QUICK BROWN FOX JUMPS OVER THE LAZY DOGS TAIL 0123456789";
-    std::string msg = BuildMessagePS9(cqText, (unsigned char)('0' + cqRepeat));
-    DWORD written = 0;
-    if (hSerial != INVALID_HANDLE_VALUE) {
-        WriteFile(hSerial, msg.c_str(), (DWORD)msg.size(), &written, nullptr);
-    }
-}
-
-void SendCT() {
-    std::lock_guard<std::mutex> lk(g_commMutex);
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    char buf[8];
-    sprintf_s(buf, "%02d%02d", st.wHour, st.wMinute);
-    std::string ctText = "CT" + std::string(buf);
-    std::string msg = BuildMessagePS9(ctText, (unsigned char)('0' + ctRepeat));
-    DWORD written = 0;
-    if (hSerial != INVALID_HANDLE_VALUE) {
-        WriteFile(hSerial, msg.c_str(), (DWORD)msg.size(), &written, nullptr);
-    }
-    lastCTSent = GetTickCount64();
-    awaitingCTAck = true;
-}
-
-void SendCX() {
-    std::lock_guard<std::mutex> lk(g_commMutex);
-    std::string payload = "CXTRVC";
-    std::string msg = BuildFrameWithRepeat(payload, (unsigned char)('0' + ctRepeat));
-    DWORD written = 0;
-    if (hSerial != INVALID_HANDLE_VALUE) {
-        WriteFile(hSerial, msg.c_str(), (DWORD)msg.size(), &written, nullptr);
-    }
-}
-
-void SendCC(const std::string& headcode, const std::wstring& berth) {
-    std::lock_guard<std::mutex> lk(g_commMutex);
-    std::string payload = "CC";
-    payload += WideToUtf8(berth);
-    payload += headcode;
-    std::string msg = BuildFrameWithRepeat(payload, (unsigned char)('0' + ctRepeat));
-    DWORD written = 0;
-    if (hSerial != INVALID_HANDLE_VALUE) {
-        WriteFile(hSerial, msg.c_str(), (DWORD)msg.size(), &written, nullptr);
-    }
-}
-
-void SendCB(const std::wstring& berth) {
-    std::lock_guard<std::mutex> lk(g_commMutex);
-    std::string payload = "CB";
-    payload += WideToUtf8(berth);
-    std::string msg = BuildFrameWithRepeat(payload, (unsigned char)('0' + ctRepeat));
-    DWORD written = 0;
-    if (hSerial != INVALID_HANDLE_VALUE) {
-        WriteFile(hSerial, msg.c_str(), (DWORD)msg.size(), &written, nullptr);
-    }
-}
-
-static void AutoMergeA305B305()
+// ✅ OPTIMIZED: Only invalidate affected berth rectangle
+void SetBerthContent(int idx, const std::wstring& content)
 {
-    int idxA = -1;
-    int idxB = -1;
+    if (idx < 0) return;
 
-    for (size_t i = 0; i < berthNames.size(); ++i)
-    {
-        if (berthNames[i] == L"A305") idxA = (int)i;
-        if (berthNames[i] == L"B305") idxB = (int)i;
-    }
+    if ((int)berthContents.size() != gridCols * gridRows) berthContents.assign(gridCols * gridRows, L"");
+    if (idx >= (int)berthContents.size()) return;
 
-    if (idxA < 0 || idxB < 0)
+    berthContents[idx] = content;
+
+    HWND hw = g_hMainWnd ? g_hMainWnd : GetActiveWindow();
+    if (!hw) {
+        InvalidateRect(nullptr, nullptr, FALSE);
         return;
-
-    const std::wstring& a = berthContents[idxA];
-    const std::wstring& b = berthContents[idxB];
-
-    if (a.empty() && !b.empty())
-    {
-        SetBerthContent(idxA, b);
-        SetBerthContent(idxB, L"");
     }
+
+    // ✅ Only invalidate the berth rectangle, not the whole window
+    RECT rc = GetBerthPaintRect(hw, idx);
+    InvalidateRect(hw, &rc, FALSE);
 }
 
-// Berth payload posted from serial thread to UI
-struct BerthPayload {
-    std::string type;
-    std::string payload;
-};
+HFONT CreateMonoFont(int pixelHeight)
+{
+    LOGFONT lf = {};
+    lf.lfHeight = -pixelHeight;
+    lf.lfWeight = FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfPitchAndFamily = FIXED_PITCH | FF_DONTCARE;
 
-// Serial reader thread
-unsigned __stdcall SerialReaderThread(void* lpParam) {
-    AppendLog("SerialReaderThread: start");
-    HWND hWnd = reinterpret_cast<HWND>(lpParam);
-    unsigned char buffer[512];
-    DWORD bytesRead = 0;
+    wcscpy_s(lf.lfFaceName, L"Inconsolata");
 
-    std::string frameBuffer;
+    HFONT hFont = CreateFontIndirectW(&lf);
 
-    while (true) {
-        if (g_hStopEvent && WaitForSingleObject(g_hStopEvent, 0) == WAIT_OBJECT_0) {
-            AppendLog("SerialReaderThread: stop event signalled");
-            break;
+    HDC hdc = GetDC(nullptr);
+    if (hdc) {
+        HFONT hOld = (HFONT)SelectObject(hdc, hFont);
+        TEXTMETRIC tm;
+        if (GetTextMetrics(hdc, &tm)) {
+            g_charW = tm.tmAveCharWidth;
+            g_charH = tm.tmHeight;
         }
-
-        if (!ReadFile(hSerial, buffer, sizeof(buffer), &bytesRead, nullptr)) {
-            Sleep(50);
-            bytesRead = 0;
-        }
-
-        if (bytesRead > 0) {
-            for (DWORD i = 0; i < bytesRead; ++i) {
-                unsigned char c = buffer[i];
-
-                if (c == ACK) {
-                    std::lock_guard<std::mutex> lk(g_commMutex);
-                    if (currentState == STATE_CQ) {
-                        ackCount++;
-                        if (ackCount >= 5) {
-                            currentState = STATE_CT;
-                            ackCount = 0;
-                            cqRepeat = 0;
-                            AppendLog("SerialReaderThread: switched to STATE_CT after ACKs");
-                            SendCX();
-                        }
-                        else {
-                            SendCQ();
-                        }
-                    }
-                    else if (currentState == STATE_CT) {
-                        failCount = 0;
-                        ctRepeat = 0;
-                        awaitingCTAck = false;
-                    }
-                    continue;
-                }
-
-                if (c == NAK) {
-                    std::lock_guard<std::mutex> lk(g_commMutex);
-                    if (currentState == STATE_CT) {
-                        failCount++;
-                        ctRepeat++;
-                        awaitingCTAck = false;
-
-                        if (ctRepeat <= 2 && failCount < 3) {
-                            SendCT();
-                        }
-                        else {
-                            currentState = STATE_CQ;
-                            failCount = 0;
-                            ctRepeat = 0;
-                            awaitingCTAck = false;
-                            SetStatusBarLink(false);
-                            SendCQ();
-                        }
-                    }
-                    continue;
-                }
-
-                frameBuffer.push_back((char)c);
-
-                if (c == ETX && i + 1 < bytesRead) {
-                    frameBuffer.push_back((char)buffer[i + 1]);
-                    std::string raw = frameBuffer;
-                    frameBuffer.clear();
-                    i++;
-
-                    DWORD bytesWritten = 0;
-                    if (ValidateMessage(raw)) {
-                        size_t stxPos = raw.find(STX);
-                        size_t etxPos = raw.find(ETX);
-                        if (stxPos != std::string::npos && etxPos != std::string::npos) {
-                            size_t payloadStart = stxPos + 2;
-                            size_t payloadLen = (etxPos > payloadStart) ? (etxPos - payloadStart) : 0;
-                            std::string payload = raw.substr(payloadStart, payloadLen);
-                            if (payload.size() >= 2) {
-                                std::string type = payload.substr(0, 2);
-                                BerthPayload* bp = new BerthPayload();
-                                bp->type = type;
-                                bp->payload = payload;
-                                PostMessage(g_hMainWnd, WM_USER + 301, 0, reinterpret_cast<LPARAM>(bp));
-                            }
-                        }
-                        WriteFile(hSerial, &ACK, 1, &bytesWritten, nullptr);
-                    }
-                    else {
-                        WriteFile(hSerial, &NAK, 1, &bytesWritten, nullptr);
-                        std::lock_guard<std::mutex> lk(g_commMutex);
-                        if (currentState == STATE_CT) {
-                            failCount++;
-                            ctRepeat++;
-                            awaitingCTAck = false;
-
-                            if (ctRepeat <= 2 && failCount < 3) {
-                                SendCT();
-                            }
-                            else {
-                                currentState = STATE_CQ;
-                                failCount = 0;
-                                ctRepeat = 0;
-                                awaitingCTAck = false;
-                                SetStatusBarLink(false);
-                                SendCQ();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> lk(g_commMutex);
-            if (currentState == STATE_CT && awaitingCTAck) {
-                ULONGLONG now = GetTickCount64();
-                if (lastCTSent != 0 && now - lastCTSent > 2000) {
-                    failCount++;
-                    ctRepeat++;
-                    awaitingCTAck = false;
-
-                    if (ctRepeat <= 2 && failCount < 3) {
-                        SendCT();
-                    }
-                    else {
-                        currentState = STATE_CQ;
-                        failCount = 0;
-                        ctRepeat = 0;
-                        awaitingCTAck = false;
-                        SetStatusBarLink(false);
-                        SendCQ();
-                    }
-                }
-            }
-        }
-
-        Sleep(10);
+        SelectObject(hdc, hOld);
+        ReleaseDC(nullptr, hdc);
     }
 
-    AppendLog("SerialReaderThread: exiting");
-    _endthreadex(0);
-    return 0;
+    return hFont;
 }
 
 static bool GetBerthPaintRectByIndex(HWND hWnd, int idx, RECT* outRc)
@@ -1257,7 +944,7 @@ static RECT GetBerthPaintRect(HWND hw, int idx)
     return rc;
 }
 
-// Draw only berths in invalid region
+// ✅ OPTIMIZED: Only redraw berths in the invalid region
 void DrawBackgroundAndBerthOverlay(HWND hWnd, HDC hdc)
 {
     if (!hWnd || !hdc) return;
@@ -1277,12 +964,13 @@ void DrawBackgroundAndBerthOverlay(HWND hWnd, HDC hdc)
     const int extraSpacing = 5;
     const int safetyPad = 2;
 
-    HBRUSH hBlack = hBlackBrush ? hBlackBrush : CreateSolidBrush(RGB(0, 0, 0));
+    HBRUSH hBlack = CreateSolidBrush(RGB(0, 0, 0));
     HBRUSH hWhite = CreateSolidBrush(RGB(255, 255, 255));
 
     RECT clientRc;
     GetClientRect(hWnd, &clientRc);
 
+    // ✅ Get the invalid region from the HDC
     RECT clipRc;
     GetClipBox(hdc, &clipRc);
 
@@ -1298,6 +986,7 @@ void DrawBackgroundAndBerthOverlay(HWND hWnd, HDC hdc)
                 (idx < (int)berthContents.size()) ? berthContents[idx] : std::wstring();
             if (content.empty()) continue;
 
+            // ✅ Skip berths completely outside the clip region
             RECT berthRect = GetBerthPaintRect(hWnd, idx);
             RECT intersectRc;
             if (!IntersectRect(&intersectRc, &berthRect, &clipRc)) continue;
@@ -1381,60 +1070,12 @@ void DrawBackgroundAndBerthOverlay(HWND hWnd, HDC hdc)
         }
     }
 
-    if (!hBlackBrush && hBlack) DeleteObject(hBlack);
+    DeleteObject(hBlack);
     DeleteObject(hWhite);
     SelectObject(hdc, hOldFont);
 }
 
-// Only invalidate affected berth rectangle
-void SetBerthContent(int idx, const std::wstring& content)
-{
-    if (idx < 0) return;
-
-    {
-        std::lock_guard<std::mutex> lk(g_berthMutex);
-        if ((int)berthContents.size() != gridCols * gridRows) berthContents.assign(gridCols * gridRows, L"");
-        if (idx >= (int)berthContents.size()) return;
-        berthContents[idx] = content;
-    }
-
-    HWND hw = g_hMainWnd ? g_hMainWnd : GetActiveWindow();
-    if (!hw) {
-        InvalidateRect(nullptr, nullptr, FALSE);
-        return;
-    }
-
-    RECT rc = GetBerthPaintRect(hw, idx);
-    InvalidateRect(hw, &rc, FALSE);
-}
-
-HFONT CreateMonoFont(int pixelHeight)
-{
-    LOGFONT lf = {};
-    lf.lfHeight = -pixelHeight;
-    lf.lfWeight = FW_NORMAL;
-    lf.lfCharSet = DEFAULT_CHARSET;
-    lf.lfPitchAndFamily = FIXED_PITCH | FF_DONTCARE;
-
-    wcscpy_s(lf.lfFaceName, L"Inconsolata");
-
-    HFONT hFont = CreateFontIndirectW(&lf);
-
-    HDC hdc = GetDC(nullptr);
-    if (hdc) {
-        HFONT hOld = (HFONT)SelectObject(hdc, hFont);
-        TEXTMETRIC tm;
-        if (GetTextMetrics(hdc, &tm)) {
-            g_charW = tm.tmAveCharWidth;
-            g_charH = tm.tmHeight;
-        }
-        SelectObject(hdc, hOld);
-        ReleaseDC(nullptr, hdc);
-    }
-
-    return hFont;
-}
-
+// ✅ OPTIMIZED: Only invalidate affected berth
 void SetBerthAt(int col, int row, const std::wstring& name)
 {
     if (col < 0 || col >= gridCols || row < 0 || row >= gridRows) return;
@@ -1468,10 +1109,307 @@ BOOL InitInstance(HINSTANCE, int);
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 
 bool OpenSerialPort();
+DWORD WINAPI SerialReaderThread(LPVOID lpParam);
 
 void HandleBerthMessage(const std::string& type, const std::string& payload);
 
 void LoadHeadcodes(const std::string& filename);
+void LoadHeadcodesListSingle(const std::string& filename);
+bool SaveHeadcodesListSingle(const std::string& filename);
+void HandleRBerth(const std::wstring& rBerth, const std::string& headcode);
+DWORD WINAPI RBerthWatcherThread(LPVOID lpParam);
+
+void SendCQ();
+void SendCT();
+void SendCX();
+
+const char ACK = 0x06;
+const char NAK = 0x15;
+const char SOH = 0x01;
+const char STX = 0x02;
+const char ETX = 0x03;
+
+const std::string SRC = "LGFU";
+const std::string DST = "LGTD";
+
+enum LinkState { STATE_CQ, STATE_CT };
+LinkState currentState = STATE_CQ;
+int ackCount = 0;
+int failCount = 0;
+int cqRepeat = 0;
+int ctRepeat = 0;
+
+ULONGLONG lastCTSent = 0;
+bool awaitingCTAck = false;
+
+std::unordered_map<std::string, std::string> headcodeMap;
+
+unsigned char CalculateSendBCC(const std::string& data) {
+    unsigned char bcc = 0;
+    for (size_t i = 1; i < data.size(); ++i) {
+        bcc ^= static_cast<unsigned char>(data[i]);
+    }
+    return bcc;
+}
+
+bool ValidateMessage(const std::string& raw) {
+    if (raw.size() < 5) return false;
+    size_t stxPos = raw.find(STX);
+    size_t etxPos = raw.find(ETX);
+    if (etxPos == std::string::npos || etxPos + 1 >= raw.size()) return false;
+
+    unsigned char calcBcc = 0;
+    if (!raw.empty() && raw[0] == SOH) {
+        for (size_t i = 1; i <= etxPos; ++i) calcBcc ^= (unsigned char)raw[i];
+    }
+    else if (stxPos != std::string::npos) {
+        for (size_t i = stxPos + 1; i <= etxPos; ++i) calcBcc ^= (unsigned char)raw[i];
+    }
+    unsigned char recvBcc = (unsigned char)raw[etxPos + 1];
+    return calcBcc == recvBcc;
+}
+
+std::string BuildMessagePS9(const std::string& classificationText, unsigned char repeatAscii) {
+    std::string msg;
+    msg.push_back(STX);
+    msg.push_back((char)repeatAscii);
+    msg += classificationText;
+    msg.push_back(ETX);
+    unsigned char bcc = CalculateSendBCC(msg);
+    msg.push_back((char)bcc);
+    return msg;
+}
+
+void SendCQ() {
+    cqRepeat = 0;
+    std::string cqText = "CQTHE QUICK BROWN FOX JUMPS OVER THE LAZY DOGS TAIL 0123456789";
+    std::string msg = BuildMessagePS9(cqText, (unsigned char)('0' + cqRepeat));
+    DWORD written;
+    if (hSerial != INVALID_HANDLE_VALUE) WriteFile(hSerial, msg.c_str(), (DWORD)msg.size(), &written, nullptr);
+}
+
+void SendCT() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char buf[8];
+    sprintf_s(buf, "%02d%02d", st.wHour, st.wMinute);
+    std::string ctText = "CT" + std::string(buf);
+    std::string msg = BuildMessagePS9(ctText, (unsigned char)('0' + ctRepeat));
+    DWORD written;
+    if (hSerial != INVALID_HANDLE_VALUE) WriteFile(hSerial, msg.c_str(), (DWORD)msg.size(), &written, nullptr);
+    lastCTSent = GetTickCount64();
+    awaitingCTAck = true;
+}
+
+void SendCX() {
+    std::string msg;
+    msg.push_back(STX);
+    msg.push_back('0' + ctRepeat);
+    msg += "CXTRVC";
+    msg.push_back(ETX);
+    unsigned char bcc = 0;
+    for (size_t i = 1; i < msg.size(); ++i) bcc ^= (unsigned char)msg[i];
+    msg.push_back(bcc);
+    DWORD written;
+    if (hSerial != INVALID_HANDLE_VALUE) WriteFile(hSerial, msg.c_str(), (DWORD)msg.size(), &written, nullptr);
+}
+
+void SendCC(const std::string& headcode, const std::wstring& berth) {
+    std::string payload = "CC";
+    payload += std::string(berth.begin(), berth.end());
+    payload += headcode;
+    std::string msg = BuildMessagePS9(payload, (unsigned char)('0' + ctRepeat));
+    DWORD written;
+    if (hSerial != INVALID_HANDLE_VALUE) WriteFile(hSerial, msg.c_str(), (DWORD)msg.size(), &written, nullptr);
+}
+
+void SendCB(const std::wstring& berth) {
+    std::string payload = "CB";
+    payload += std::string(berth.begin(), berth.end());
+    std::string msg = BuildMessagePS9(payload, (unsigned char)('0' + ctRepeat));
+    DWORD written;
+    if (hSerial != INVALID_HANDLE_VALUE) WriteFile(hSerial, msg.c_str(), (DWORD)msg.size(), &written, nullptr);
+}
+
+static void AutoMergeA305B305()
+{
+    int idxA = -1;
+    int idxB = -1;
+
+    for (size_t i = 0; i < berthNames.size(); ++i)
+    {
+        if (berthNames[i] == L"A305") idxA = (int)i;
+        if (berthNames[i] == L"B305") idxB = (int)i;
+    }
+
+    if (idxA < 0 || idxB < 0)
+        return;
+
+    const std::wstring& a = berthContents[idxA];
+    const std::wstring& b = berthContents[idxB];
+
+    if (a.empty() && !b.empty())
+    {
+        SetBerthContent(idxA, b);
+        SetBerthContent(idxB, L"");
+    }
+}
+
+// SerialReaderThread now posts payloads to UI thread for processing
+DWORD WINAPI SerialReaderThread(LPVOID lpParam) {
+    HWND hWnd = (HWND)lpParam;
+    AppendLog("SerialReaderThread: start");
+    unsigned char buffer[512];
+    DWORD bytesRead = 0;
+
+    std::string frameBuffer;
+
+    while (true) {
+        if (!ReadFile(hSerial, buffer, sizeof(buffer), &bytesRead, nullptr)) {
+            Sleep(50);
+            bytesRead = 0;
+        }
+
+        if (bytesRead > 0) {
+            for (DWORD i = 0; i < bytesRead; ++i) {
+                unsigned char c = buffer[i];
+
+                if (c == ACK) {
+                    if (currentState == STATE_CQ) {
+                        ackCount++;
+                        if (ackCount >= 5) {
+                            currentState = STATE_CT;
+                            ackCount = 0;
+                            cqRepeat = 0;
+                            // marshal status update
+                            if (g_hMainWnd && IsWindow(g_hMainWnd))
+                                PostMessage(g_hMainWnd, WM_USER_SET_STATUS, (WPARAM)1, 0);
+                            SendCX();
+                        }
+                        else {
+                            SendCQ();
+                        }
+                    }
+                    else if (currentState == STATE_CT) {
+                        failCount = 0;
+                        ctRepeat = 0;
+                        awaitingCTAck = false;
+                    }
+                    continue;
+                }
+
+                if (c == NAK) {
+                    if (currentState == STATE_CT) {
+                        failCount++;
+                        ctRepeat++;
+                        awaitingCTAck = false;
+
+                        if (ctRepeat <= 2 && failCount < 3) {
+                            SendCT();
+                        }
+                        else {
+                            currentState = STATE_CQ;
+                            failCount = 0;
+                            ctRepeat = 0;
+                            awaitingCTAck = false;
+                            if (g_hMainWnd && IsWindow(g_hMainWnd))
+                                PostMessage(g_hMainWnd, WM_USER_SET_STATUS, (WPARAM)0, 0);
+                            SendCQ();
+                        }
+                    }
+                    continue;
+                }
+
+                frameBuffer.push_back((char)c);
+
+                if (c == ETX && i + 1 < bytesRead) {
+                    frameBuffer.push_back((char)buffer[i + 1]);
+                    std::string raw = frameBuffer;
+                    frameBuffer.clear();
+                    i++;
+
+                    DWORD bytesWritten;
+                    if (ValidateMessage(raw)) {
+                        size_t stxPos = raw.find(STX);
+                        size_t etxPos = raw.find(ETX);
+                        if (stxPos != std::string::npos && etxPos != std::string::npos) {
+                            std::string payload = raw.substr(stxPos + 2, etxPos - (stxPos + 2));
+                            if (payload.size() >= 2) {
+                                std::string type = payload.substr(0, 2);
+                                if (type == "CA" || type == "CB" || type == "CC") {
+                                    // marshal berth payload to UI thread
+                                    if (g_hMainWnd && IsWindow(g_hMainWnd)) {
+                                        BerthPayload* bp = new BerthPayload();
+                                        bp->type = type;
+                                        bp->payload = payload;
+                                        PostMessage(g_hMainWnd, WM_USER_BERTH_PAYLOAD, 0, (LPARAM)bp);
+                                    }
+                                    else {
+                                        HandleBerthMessage(type, payload);
+                                    }
+                                }
+                                if (type == "CT" && currentState == STATE_CT) {
+                                    failCount = 0;
+                                    ctRepeat = 0;
+                                    awaitingCTAck = false;
+                                }
+                            }
+                        }
+                        WriteFile(hSerial, &ACK, 1, &bytesWritten, nullptr);
+                    }
+                    else {
+                        WriteFile(hSerial, &NAK, 1, &bytesWritten, nullptr);
+                        if (currentState == STATE_CT) {
+                            failCount++;
+                            ctRepeat++;
+                            awaitingCTAck = false;
+
+                            if (ctRepeat <= 2 && failCount < 3) {
+                                SendCT();
+                            }
+                            else {
+                                currentState = STATE_CQ;
+                                failCount = 0;
+                                ctRepeat = 0;
+                                awaitingCTAck = false;
+                                if (g_hMainWnd && IsWindow(g_hMainWnd))
+                                    PostMessage(g_hMainWnd, WM_USER_SET_STATUS, (WPARAM)0, 0);
+                                SendCQ();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (currentState == STATE_CT && awaitingCTAck) {
+            ULONGLONG now = GetTickCount64();
+            if (lastCTSent != 0 && now - lastCTSent > 2000) {
+                failCount++;
+                ctRepeat++;
+                awaitingCTAck = false;
+
+                if (ctRepeat <= 2 && failCount < 3) {
+                    SendCT();
+                }
+                else {
+                    currentState = STATE_CQ;
+                    failCount = 0;
+                    ctRepeat = 0;
+                    awaitingCTAck = false;
+                    if (g_hMainWnd && IsWindow(g_hMainWnd))
+                        PostMessage(g_hMainWnd, WM_USER_SET_STATUS, (WPARAM)0, 0);
+                    SendCQ();
+                }
+            }
+        }
+
+        Sleep(10);
+    }
+
+    AppendLog("SerialReaderThread: exit");
+    return 0;
+}
 
 void LoadHeadcodes(const std::string& filename) {
     headcodeMap.clear();
@@ -1487,7 +1425,7 @@ void LoadHeadcodes(const std::string& filename) {
     }
 }
 
-// Edit-enter subclass (unchanged logic, safe buffers)
+// ✅ OPTIMIZED: Immediate feedback on Enter key press
 LRESULT CALLBACK EditEnterSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
     UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
 {
@@ -1543,21 +1481,25 @@ LRESULT CALLBACK EditEnterSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
                 }
 
                 if (foundIdx >= 0) {
-                    // CLEAR FIELDS IMMEDIATELY (before serial send)
+                    // ✅ CLEAR FIELDS IMMEDIATELY (before serial send)
                     SetWindowTextW(hBerth, L"");
                     SetWindowTextW(hDesc, L"");
 
+                    // ✅ Invalidate both edit fields to show clearing immediately
                     InvalidateRect(hBerth, nullptr, TRUE);
                     InvalidateRect(hDesc, nullptr, FALSE);
                     UpdateWindow(hBerth);
                     UpdateWindow(hDesc);
 
+                    // Update model
                     SetBerthContent(foundIdx, L"");
 
+                    // Send serial command
                     SendCB(berthStr);
                 }
                 else
                 {
+                    // Clear fields anyway
                     SetWindowTextW(hBerth, L"");
                     SetWindowTextW(hDesc, L"");
                 }
@@ -1579,19 +1521,22 @@ LRESULT CALLBACK EditEnterSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
                 }
 
                 if (foundIdx >= 0) {
+                    // ✅ Update model IMMEDIATELY
                     SetBerthContent(foundIdx, descStr);
                 }
 
+                // ✅ CLEAR FIELDS IMMEDIATELY (before serial send)
                 SetWindowTextW(hBerth, L"");
                 SetWindowTextW(hDesc, L"");
 
+                // ✅ Invalidate both edit fields to show clearing immediately
                 InvalidateRect(hBerth, nullptr, TRUE);
                 InvalidateRect(hDesc, nullptr, FALSE);
                 UpdateWindow(hBerth);
                 UpdateWindow(hDesc);
 
                 if (foundIdx >= 0) {
-                    std::string aDesc = WideToUtf8(descStr);
+                    std::string aDesc(descStr.begin(), descStr.end());
                     std::wstring wBerthW = berthStr;
                     SendCC(aDesc, wBerthW);
                 }
@@ -1634,12 +1579,12 @@ ATOM MyRegisterClass(HINSTANCE hInstance) {
 
 BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
     AppendLog("InitInstance: start");
-    if (!CheckMachineLock())
-    {
-        AppendLog("InitInstance: CheckMachineLock failed, aborting");
-        return FALSE;   // stop startup immediately
-    }
 
+    // ------------------------------------------------------------
+    //  MACHINE LICENCE CHECK (DPAPI + HASH)
+    // ------------------------------------------------------------
+    if (!CheckMachineLock())
+        return FALSE;   // stop startup immediately
     hInst = hInstance;
 
     Gdiplus::GdiplusStartupInput gdiplusStartupInput;
@@ -1653,11 +1598,8 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
         else {
             if (g_mapBitmap) { delete g_mapBitmap; g_mapBitmap = nullptr; }
             g_havePngBackground = false;
-            AppendLog("InitInstance: no MA01.png");
+            AppendLog("InitInstance: failed to load MA01.png");
         }
-    }
-    else {
-        AppendLog("InitInstance: Gdiplus startup failed");
     }
 
     int desiredMonoPx = 22;
@@ -1703,12 +1645,10 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
         L"Hebden Bridge O.C.U - v1.34 - © DB Systems 2026",
         style, winX, winY, winW, winH,
         nullptr, nullptr, hInstance, nullptr);
-    if (!hWnd) {
-        AppendLog("InitInstance: CreateWindowW failed");
-        return FALSE;
-    }
+    if (!hWnd) return FALSE;
 
     AppendLog("InitInstance: CreateWindowW succeeded");
+
     g_hMainWnd = hWnd;
     if (!g_fullscreen) {
         EnforceFixedWindowSize(g_hMainWnd);
@@ -1716,7 +1656,14 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
 
     hBlackBrush = CreateSolidBrush(RGB(0, 0, 0));
 
+    g_hMainWnd = hWnd;
+
     PostMessage(g_hMainWnd, WM_APP + 1, 0, 0);
+
+    if (!g_gdiplusToken) {
+        Gdiplus::GdiplusStartupInput gdiplusStartupInput2;
+        Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdiplusStartupInput2, nullptr);
+    }
 
     LoadEmbeddedFont();
 
@@ -1740,9 +1687,15 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
         SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     }
 
-    // HIDE MOUSE CURSOR
+    LoadPngBackgroundIfPresent();
+
+    // ------------------------------------------------------------
+    //  HIDE MOUSE CURSOR
+    // ------------------------------------------------------------
     while (ShowCursor(FALSE) >= 0) {}
     SetCursor(NULL);
+
+    int editWidth = 0;
 
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES };
     InitCommonControlsEx(&icc);
@@ -1765,14 +1718,16 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
 
     SetStatusBarLink(false);
 
-    int rightPanelX = 10;
+    int rightPanelX = editWidth + 10;
     int rightPanelY = 10;
 
     LOGFONT lf = { 0 };
     lf.lfHeight = 16;
     lf.lfWeight = FW_BOLD;
     wcscpy_s(lf.lfFaceName, L"Segoe UI");
-    g_hBoldFont = CreateFontIndirect(&lf);
+    HFONT hBoldFont = CreateFontIndirect(&lf);
+
+    std::vector<std::wstring> berths = {};
 
     int rightPanelWidth = 350;
     int colWidth = 0;
@@ -1780,12 +1735,14 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
 
     int totalSlots = gridCols * gridRows;
     berthNames.assign(totalSlots, L"");
-    berthContents.assign(totalSlots, L"");
+
+    berthNames.assign(gridCols * gridRows, L"");
+    berthContents.assign(gridCols * gridRows, L"");
     g_hMainWnd = hWnd;
 
     {
         HDC hdc = GetDC(hWnd);
-        HFONT hOld = (HFONT)SelectObject(hdc, g_hBoldFont);
+        HFONT hOld = (HFONT)SelectObject(hdc, hBoldFont);
         SIZE sz = { 0, 0 };
         GetTextExtentPoint32W(hdc, L"0000", 4, &sz);
         berthFieldWidth = sz.cx + 16;
@@ -1795,6 +1752,22 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
 
     colWidth = (gridCols > 0) ? std::max(1, rightPanelWidth / gridCols) : 8;
     rowHeight = max(g_charH + 8, 24);
+
+    for (int i = 0; i < totalSlots; ++i) {
+        int col = i % gridCols;
+        int row = i / gridCols;
+        int x = editWidth + col * colWidth;
+        int y = row * rowHeight;
+
+        const wchar_t* labelText = L"";
+        if ((size_t)i < berths.size()) {
+            labelText = berths[i].c_str();
+            berthNames[i] = berths[i];
+        }
+        else if (!berthNames[i].empty()) {
+            labelText = berthNames[i].c_str();
+        }
+    }
 
     int manualX = rightPanelX + 10;
     int manualY = rightPanelY;
@@ -1813,6 +1786,9 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
         hInstance,
         nullptr);
 
+    SetWindowPos(hBerthEdit, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+
     hDescEdit = CreateWindowExW(
         0,
         L"EDIT",
@@ -1824,15 +1800,18 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
         hInstance,
         nullptr);
 
+    SetWindowPos(hDescEdit, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+
     SetWindowSubclass(hBerthEdit, EditCaretSubclassProc, 1, 0);
     SetWindowSubclass(hDescEdit, EditCaretSubclassProc, 1, 0);
 
     SetWindowSubclass(hBerthEdit, EditEnterSubclassProc, 2, 0);
     SetWindowSubclass(hDescEdit, EditEnterSubclassProc, 2, 0);
 
-    g_hEditFont = CreateMonoFont(26);
-    SendMessage(hBerthEdit, WM_SETFONT, (WPARAM)g_hEditFont, TRUE);
-    SendMessage(hDescEdit, WM_SETFONT, (WPARAM)g_hEditFont, TRUE);
+    HFONT hEditFont = CreateMonoFont(26);
+    SendMessage(hBerthEdit, WM_SETFONT, (WPARAM)hEditFont, TRUE);
+    SendMessage(hDescEdit, WM_SETFONT, (WPARAM)hEditFont, TRUE);
 
     SendMessageW(hDescEdit, EM_SETLIMITTEXT, (WPARAM)4, 0);
 
@@ -1862,15 +1841,14 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
                 manualW_local, manualH_local, TRUE);
     }
 
-    bool serialOpened = OpenSerialPort();
-    AppendLog("InitInstance: OpenSerialPort returned %d", (int)serialOpened);
-
-    if (serialOpened) {
-        g_hStopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-        unsigned threadId = 0;
-        g_hSerialThread = (HANDLE)_beginthreadex(nullptr, 0, SerialReaderThread, hWnd, 0, &threadId);
+    if (OpenSerialPort()) {
+        HANDLE hThread = CreateThread(nullptr, 0, SerialReaderThread, hWnd, 0, nullptr);
+        if (hThread) CloseHandle(hThread);
         SetTimer(hWnd, 1, 30000, NULL);
     }
+
+    berthNames.assign(gridCols * gridRows, L"");
+    berthContents.assign(gridCols * gridRows, L"");
 
     HardcodeBerthPlacements();
 
@@ -1897,6 +1875,13 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
 
 LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
+    if ((GetAsyncKeyState(VK_F12) & 0x8000) &&
+        (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+        (GetAsyncKeyState(VK_CONTROL) & 0x8000))
+    {
+        ExitProcess(0);
+    }
+
     switch (message)
     {
     case WM_GETDLGCODE:
@@ -1931,11 +1916,24 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         SetTimer(hWnd, 200, 600, NULL);
         return 0;
 
+    case WM_USER_SET_STATUS:
+        SetStatusBarLink((wParam != 0));
+        return 0;
+
+    case WM_USER_BERTH_PAYLOAD:
+    {
+        BerthPayload* bp = reinterpret_cast<BerthPayload*>(lParam);
+        if (bp) {
+            HandleBerthMessage(bp->type, bp->payload);
+            delete bp;
+        }
+        return 0;
+    }
+
     case WM_TIMER:
 
         if (wParam == 1)
         {
-            std::lock_guard<std::mutex> lk(g_commMutex);
             if (currentState == STATE_CQ)
             {
                 if (ackCount == 0) SendCQ();
@@ -2102,7 +2100,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         {
             if (hBerthEdit && hDescEdit)
             {
-                // Safe read: allocate len+1, then resize to actual copied characters
+                // Safe read into std::wstring: allocate len+1 to allow null terminator
                 int len = GetWindowTextLengthW(hBerthEdit);
                 std::wstring full;
                 full.resize((size_t)len + 1);
@@ -2110,7 +2108,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 if (copied < 0) copied = 0;
                 full.resize((size_t)copied);
 
-                // remove CR/LF characters
                 full.erase(std::remove(full.begin(), full.end(), L'\r'), full.end());
                 full.erase(std::remove(full.begin(), full.end(), L'\n'), full.end());
 
@@ -2173,41 +2170,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     }
     break;
 
-    case WM_USER + 301:
-    {
-        BerthPayload* bp = reinterpret_cast<BerthPayload*>(lParam);
-        if (bp) {
-            HandleBerthMessage(bp->type, bp->payload);
-            delete bp;
-        }
-        return 0;
-    }
-
     case WM_DESTROY:
-        AppendLog("WM_DESTROY");
-        if (g_hStopEvent) {
-            SetEvent(g_hStopEvent);
-        }
-
-        if (g_hSerialThread) {
-            WaitForSingleObject(g_hSerialThread, 3000);
-            CloseHandle(g_hSerialThread);
-            g_hSerialThread = nullptr;
-        }
-        if (g_hStopEvent) {
-            CloseHandle(g_hStopEvent);
-            g_hStopEvent = nullptr;
-        }
-
-        if (hSerial != INVALID_HANDLE_VALUE) { CloseHandle(hSerial); hSerial = INVALID_HANDLE_VALUE; }
+        if (hSerial != INVALID_HANDLE_VALUE) CloseHandle(hSerial);
         if (g_mapBitmap) { delete g_mapBitmap; g_mapBitmap = nullptr; }
         if (g_gdiplusToken) { Gdiplus::GdiplusShutdown(g_gdiplusToken); g_gdiplusToken = 0; }
-
-        if (hBlackBrush) { DeleteObject(hBlackBrush); hBlackBrush = nullptr; }
-        if (g_hBoldFont) { DeleteObject(g_hBoldFont); g_hBoldFont = nullptr; }
-        if (g_hEditFont) { DeleteObject(g_hEditFont); g_hEditFont = nullptr; }
-        if (g_hMonoFont) { DeleteObject(g_hMonoFont); g_hMonoFont = nullptr; }
-
+        AppendLog("WM_DESTROY - exiting");
         PostQuitMessage(0);
         break;
 
@@ -2226,26 +2193,18 @@ bool OpenSerialPort() {
     hSerial = CreateFileW(L"\\\\.\\COM21", GENERIC_READ | GENERIC_WRITE, 0,
         nullptr, OPEN_EXISTING, 0, nullptr);
     if (hSerial == INVALID_HANDLE_VALUE) {
-        AppendLog("OpenSerialPort: CreateFileW failed");
-        // Do not show MessageBox here (could be intrusive); log and return false
+        MessageBoxW(nullptr, L"Failed to open COM21", L"Error", MB_OK | MB_ICONERROR);
+        AppendLog("OpenSerialPort: failed to open COM21");
         return false;
     }
     DCB dcb = { 0 };
     dcb.DCBlength = sizeof(dcb);
-    if (!GetCommState(hSerial, &dcb)) {
-        AppendLog("OpenSerialPort: GetCommState failed");
-        CloseHandle(hSerial); hSerial = INVALID_HANDLE_VALUE;
-        return false;
-    }
+    if (!GetCommState(hSerial, &dcb)) { AppendLog("OpenSerialPort: GetCommState failed"); return false; }
     dcb.BaudRate = 9600;
     dcb.ByteSize = 7;
     dcb.StopBits = ONESTOPBIT;
     dcb.Parity = EVENPARITY;
-    if (!SetCommState(hSerial, &dcb)) {
-        AppendLog("OpenSerialPort: SetCommState failed");
-        CloseHandle(hSerial); hSerial = INVALID_HANDLE_VALUE;
-        return false;
-    }
+    if (!SetCommState(hSerial, &dcb)) { AppendLog("OpenSerialPort: SetCommState failed"); return false; }
     COMMTIMEOUTS to = { 0 };
     to.ReadIntervalTimeout = 50;
     to.ReadTotalTimeoutConstant = 50;
@@ -2255,122 +2214,15 @@ bool OpenSerialPort() {
     return true;
 }
 
-// HandleBerthMessage runs on UI thread (posted by serial thread)
-void HandleBerthMessage(const std::string& type, const std::string& payload)
-{
-    AppendLog("HandleBerthMessage: type=%s payload=%s", type.c_str(), payload.c_str());
-
-    if (type == "CA")
-    {
-        if (payload.size() < 10) return;
-
-        std::string fromBerth = payload.substr(2, 4);
-        std::string toBerth = payload.substr(6, 4);
-        std::string content = (payload.size() > 10) ? payload.substr(10, 4) : std::string();
-
-        std::wstring wFrom = NormalizeBerth(std::wstring(fromBerth.begin(), fromBerth.end()));
-        std::wstring wTo = NormalizeBerth(std::wstring(toBerth.begin(), toBerth.end()));
-        std::wstring wContent(content.begin(), content.end());
-
-        for (size_t i = 0; i < berthNames.size(); ++i)
-        {
-            if (!berthNames[i].empty() && berthNames[i] == wFrom)
-            {
-                SetBerthContent((int)i, L"");
-                break;
-            }
-        }
-
-        for (size_t i = 0; i < berthNames.size(); ++i)
-        {
-            if (!berthNames[i].empty() && berthNames[i] == wTo)
-            {
-                SetBerthContent((int)i, wContent);
-                break;
-            }
-        }
-        AutoMergeA305B305();
-
-        if (wTo == L"0311" && !wContent.empty())
-        {
-            PostMessage(g_hMainWnd, WM_APP + 200, 0, 0);
-        }
-
-        return;
-    }
-
-    else if (type == "CC")
-    {
-        if (payload.size() < 6) return;
-
-        std::string berth = payload.substr(2, 4);
-        std::string content = (payload.size() > 6) ? payload.substr(6, 4) : std::string();
-
-        std::wstring wBerth = NormalizeBerth(std::wstring(berth.begin(), berth.end()));
-        std::wstring wContent(content.begin(), content.end());
-
-        auto Normalize = [](const std::wstring& s) -> std::wstring {
-            size_t a = 0;
-            while (a < s.size() && iswspace(s[a])) ++a;
-            size_t b = s.size();
-            while (b > a && iswspace(s[b - 1])) --b;
-            return s.substr(a, b - a);
-            };
-
-        int foundIdx = -1;
-        for (size_t i = 0; i < berthNames.size(); ++i)
-        {
-            if (!berthNames[i].empty() && berthNames[i] == wBerth)
-            {
-                foundIdx = (int)i;
-                break;
-            }
-        }
-
-        if (foundIdx < 0) return;
-
-        if ((int)berthContents.size() <= foundIdx)
-            berthContents.resize(foundIdx + 1, L"");
-
-        std::wstring normIncoming = Normalize(wContent);
-        std::wstring normCurrent = Normalize(berthContents[foundIdx]);
-
-        if (normIncoming == normCurrent)
-            return;
-
-        SetBerthContent(foundIdx, wContent);
-        AutoMergeA305B305();
-
-        return;
-    }
-
-    else if (type == "CB")
-    {
-        if (payload.size() < 6) return;
-
-        std::string berth = payload.substr(2, 4);
-
-        std::wstring wBerth = NormalizeBerth(std::wstring(berth.begin(), berth.end()));
-
-        for (size_t i = 0; i < berthNames.size(); ++i)
-        {
-            if (!berthNames[i].empty() && berthNames[i] == wBerth)
-            {
-                SetBerthContent((int)i, L"");
-                AutoMergeA305B305();
-                break;
-            }
-        }
-
-        return;
-    }
-}
-
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     _In_opt_ HINSTANCE hPrevInstance,
     _In_ LPWSTR    lpCmdLine,
     _In_ int       nCmdShow)
 {
+    // Install unhandled exception filter and start logging
+    AppendLog("wWinMain start, cmdline=%ws", lpCmdLine ? lpCmdLine : L"(null)");
+    SetUnhandledExceptionFilter(MyUnhandledExceptionFilter);
+
     if (lpCmdLine && wcsstr(lpCmdLine, L"--fullscreen")) {
         g_fullscreen = false;
     }
@@ -2379,6 +2231,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     MyRegisterClass(hInstance);
 
     if (!InitInstance(hInstance, nCmdShow)) {
+        AppendLog("InitInstance failed");
         return FALSE;
     }
 
@@ -2392,5 +2245,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
         }
     }
 
+    AppendLog("wWinMain exit");
     return (int)msg.wParam;
 }
