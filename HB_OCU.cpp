@@ -1,7 +1,12 @@
-/* Full file: HB_OCU.cpp
-   Replaced HB_OCU.cpp with marshaling of UI calls, logging, exception filter,
-   and GetWindowTextW safety fixes.
-   Note: keep your resource.h and .rc resources in the project as before.
+/* 
+HEBDEN BRIDGE OCU - OPTIMIZED VERSION v1.34
+ v1.34 Several enhancements added by CoPilot to fix issues with screen redraw when logging in remotely
+ v1.33 Machine lock and HASH check
+ v1.32 Mouse curser hidden
+ v1.31 SetBerthContent() called BEFORE serial send
+ v1.3 Performance optimization: Reduced paint calls and regional invalidation
+ Previous versions: See original file for complete history
+
 */
 
 #ifndef NOMINMAX
@@ -1409,6 +1414,111 @@ DWORD WINAPI SerialReaderThread(LPVOID lpParam) {
 
     AppendLog("SerialReaderThread: exit");
     return 0;
+}
+void HandleBerthMessage(const std::string& type, const std::string& payload)
+{
+    if (type == "CA")
+    {
+        if (payload.size() < 10) return;
+
+        std::string fromBerth = payload.substr(2, 4);
+        std::string toBerth = payload.substr(6, 4);
+        std::string content = (payload.size() > 10) ? payload.substr(10, 4) : std::string();
+
+        std::wstring wFrom = NormalizeBerth(std::wstring(fromBerth.begin(), fromBerth.end()));
+        std::wstring wTo = NormalizeBerth(std::wstring(toBerth.begin(), toBerth.end()));
+        std::wstring wContent(content.begin(), content.end());
+
+        for (size_t i = 0; i < berthNames.size(); ++i)
+        {
+            if (!berthNames[i].empty() && berthNames[i] == wFrom)
+            {
+                SetBerthContent((int)i, L"");
+                break;
+            }
+        }
+
+        for (size_t i = 0; i < berthNames.size(); ++i)
+        {
+            if (!berthNames[i].empty() && berthNames[i] == wTo)
+            {
+                SetBerthContent((int)i, wContent);
+                break;
+            }
+        }
+        AutoMergeA305B305();
+
+        if (wTo == L"0311" && !wContent.empty())
+        {
+            PostMessage(g_hMainWnd, WM_APP + 200, 0, 0);
+        }
+
+        return;
+    }
+    else if (type == "CC")
+    {
+        if (payload.size() < 6) return;
+
+        std::string berth = payload.substr(2, 4);
+        std::string content = (payload.size() > 6) ? payload.substr(6, 4) : std::string();
+
+        std::wstring wBerth = NormalizeBerth(std::wstring(berth.begin(), berth.end()));
+        std::wstring wContent(content.begin(), content.end());
+
+        auto Normalize = [](const std::wstring& s) -> std::wstring {
+            size_t a = 0;
+            while (a < s.size() && iswspace(s[a])) ++a;
+            size_t b = s.size();
+            while (b > a && iswspace(s[b - 1])) --b;
+            return s.substr(a, b - a);
+            };
+
+        int foundIdx = -1;
+        for (size_t i = 0; i < berthNames.size(); ++i)
+        {
+            if (!berthNames[i].empty() && berthNames[i] == wBerth)
+            {
+                foundIdx = (int)i;
+                break;
+            }
+        }
+
+        if (foundIdx < 0) return;
+
+        if ((int)berthContents.size() <= foundIdx)
+            berthContents.resize(foundIdx + 1, L"");
+
+        std::wstring normIncoming = Normalize(wContent);
+        std::wstring normCurrent = Normalize(berthContents[foundIdx]);
+
+        if (normIncoming == normCurrent)
+            return;
+
+        SetBerthContent(foundIdx, wContent);
+        AutoMergeA305B305();
+
+        return;
+    }
+    else if (type == "CB")
+    {
+        if (payload.size() < 6) return;
+
+        std::string berth = payload.substr(2, 4);
+
+        std::wstring wBerth = NormalizeBerth(std::wstring(berth.begin(), berth.end()));
+
+        for (size_t i = 0; i < berthNames.size(); ++i)
+        {
+            if (!berthNames[i].empty() && berthNames[i] == wBerth)
+            {
+                SetBerthContent((int)i, L"");
+                AutoMergeA305B305();
+                break;
+            }
+        }
+
+        return;
+    }
 }
 
 void LoadHeadcodes(const std::string& filename) {
